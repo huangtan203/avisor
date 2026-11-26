@@ -234,3 +234,30 @@ WARN[3]: [RTDBG-NEG] remove after dequeue ret=0 (expect 0)
 - 谁写入了 `head`/`count` 的越界值，**未定位**。需在 `vgic_pending_push`/`pop` 的写入处或对 `virt+80`/`virt+88` 加写入记录才能确认。
 
 **插桩状态**：`[VPDBG]` 守卫已于本轮还原（`git diff -- hypervisor guests` 为 0 行，`bin_virt/kernel8.img` 中 `VPDBG` 计数为 0）。
+
+### 7.8 vgic_pending 字段写入者定位：入口守卫 40 轮 0 命中
+
+**插桩设计**：在 `vgic_pending_push` 与 `vgic_pending_pop` 的**函数入口**（取锁之后、读写字段之前）检查 `head >= VGIC_PENDING_CAPACITY` 或 `count > VGIC_PENDING_CAPACITY`，命中即打印 `head/tail/count/virt/__builtin_return_address(0)`。
+
+**为什么入口守卫优于出口守卫**：`push` 与 `pop` 自身对 `tail`/`head` 都做了 `% VGIC_PENDING_CAPACITY` 归一化，`count` 只做 `++`/`--`。因此 `head > 32` 或 `count > 32` **不可能**由这两个函数自身的算术产生。出口守卫只能说明"写完后越界"，入口守卫才能捕捉"进入时已被破坏"并给出调用者 RA。
+
+**结果（40 轮，`/tmp/wdbg2_runs/`）**：
+
+| 项 | 值 |
+|---|---|
+| 轮数 | 40 |
+| PANIC 轮 | 2 |
+| `[WDBG]` 命中 | 0 |
+
+两次 PANIC 签名：
+- `r08.log`：`esr=86000006, elr=far=x30=0x7e00000, sp=41097ea0`。属签名 B 形态（三者相等），但常量是 `0x7e00000`，既非旧记录的 `0/1/8/10`，也非 7.5 节的 `0xa`，为**新值**。
+- `r18.log`：`esr=97800005, elr=0x400b105c, far=0x41096050, x30=0x400b1058, sp=41097e60`。`elr` 落在 `vgic_pending_pop`（`0x400b0f18`）范围内，但入口守卫未触发。
+
+**结论**：
+- 本批 40 轮中，`vgic_pending` 的 `head`/`tail`/`count` 越界假设**没有证据支持**（入口守卫 0 命中）。
+- `r18` 虽在 `vgic_pending_pop` 内出错，但因入口守卫未命中，其越界访存**不是**由 `head`/`count` 字段越界引起。`far=0x41096050` 指向 `0x4109xxxx` 数据区，而非 7.7 节观察到的栈区 `0x4108bxxx` 或 `virt` 结构体。成因**未验证**。
+- 7.7 节 `r36` 的单次 `head=count=0x4108BD30` 命中在本批**未能复现**，其真实性仍**未确定**。
+
+**未定位**：`vgic_pending_pop` 内 `r18` 的越界访存成因；`pending[head]` 之外地址的来源。
+
+**插桩状态**：`[WDBG]` 守卫已于本轮还原（`git diff -- hypervisor guests` 为 0 行，`bin_virt/kernel8.img` 中 `WDBG` 计数为 0）。
