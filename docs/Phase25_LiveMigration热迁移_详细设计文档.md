@@ -14,7 +14,7 @@ Phase 25 实现了单 Hypervisor 实例内两个 task 之间的 **pre-copy 迁�
 
 - ✅ 实现基于 Stage-2 AF 位的脏页跟踪
 - ✅ 实现迭代预拷贝（pre-copy）迁移流程
-- ⚠️ 单 vCPU stop-and-copy 原型；双 vCPU VM 整体停机和状态转移尚未实现
+- ✅ stop-and-copy 原型：单 vCPU 为 Phase 25 原始实现；双 vCPU 整体停机与状态转移由 Phase 33 实现（原"尚未实现"描述已过时）
 - ✅ 实现目标 VM 的恢复执行路径（ERET 到 HVC+4）
 - ✅ 迁移后 Guest 可正确感知新的 VMID 并校验内存内容
 - ✅ 新增 3 个 HVC 接口：MIGRATE_START / PRECOPY / FINISH
