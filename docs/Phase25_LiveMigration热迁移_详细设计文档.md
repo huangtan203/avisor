@@ -8,7 +8,9 @@
 
 前面的 Phase 已经建立了完整的 VM 生命周期：创建、调度、内存虚拟化、中断虚拟化、设备直通。但一个生产级 Hypervisor 还需要**热迁移（Live Migration）**能力——在不中断 Guest 运行的前提下，把一个 VM 从一台物理机（或一个 Hypervisor 实例）迁移到另一台，用于负载均衡、硬件维护、故障规避。
 
-Phase 25 实现了单 Hypervisor 实例内两个 task 之间的 **pre-copy 迁移原型**。当前实现只转移发起迁移的 vCPU；当源 VM 含有其他 vCPU 时，Hypervisor 会拒绝启动迁移。因此当前版本不支持双 vCPU VM 的整体迁移，也不应视为生产级 Live Migration。
+Phase 25 实现了单 Hypervisor 实例内两个 task 之间的 **pre-copy 迁移原型**。Phase 25 初版只转移发起迁移的 vCPU，源 VM 含其他 vCPU 时拒绝启动迁移。该限制已在 Phase 33 解除，当前代码支持双 vCPU VM 整体迁移（见第 1.2 节）。原型仍不应视为生产级 Live Migration。
+
+> **更正（Phase 203 核对）**：本节原文"当前版本不支持双 vCPU VM 的整体迁移"已过时。`hypervisor/common/migration.c` 的 `START` 已不拒绝多 vCPU 源，Phase 33 的双 vCPU 流程已实现，Test 21 在 QEMU 30 轮全部通过（未验证寄存器/vGIC/定时器一致性）。
 
 ### 1.2 目标
 
