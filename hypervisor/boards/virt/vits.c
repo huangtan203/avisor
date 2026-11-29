@@ -653,6 +653,25 @@ static int vits_cmd_discard(struct vits_state *vits, uint64_t cmd[4],
 }
 
 /*
+ * 判定 opcode 是否为「规范合法但本实现不支持」。
+ *
+ * GICv3 ITS 规范（ARM IHI 0069）定义的命令并不止 vits.h 中已实现的那 5 条；
+ * Guest 驱动在正常初始化流程中会发出其中的若干条。这类命令与真正非法的
+ * opcode 需要区分上报：
+ *   合法但未支持 → VITS_ERR_UNSUPPORTED，表示是实现缺口
+ *   非法 opcode   → VITS_ERR_UNKNOWN_OPCODE，表示 Guest 发了非法命令
+ *
+ * 当前 vits.h 尚未登记任何合法但未实现的 opcode（各命令码需按规范原文核对，
+ * 未经核对不写入），因此本函数恒返回 0，default 分支的行为与 Phase 9 一致。
+ * 补入 VITS_CMD_* 定义后，只需在此处放开对应 opcode，分派逻辑无需改动。
+ */
+static int vits_opcode_legal_but_unsupported(uint8_t opcode)
+{
+    (void)opcode;
+    return 0;
+}
+
+/*
  * 处理一条命令
  */
 static int vits_process_one(struct vits_state *vits, uint64_t offset)
@@ -695,7 +714,17 @@ static int vits_process_one(struct vits_state *vits, uint64_t offset)
          * 未知 opcode 视为命令失败：不猜测其语义，也不消费该槽位。
          * 与其它失败路径一致，由 vits_process_cmdq() 停止队列并保留 CREADR。
          * 同一停止点被重复访问时不再重复告警。
+         *
+         * 规范合法但本实现未支持的命令单独上报 UNSUPPORTED，便于区分
+         * 「Guest 发了非法命令」与「Hypervisor 有实现缺口」。
          */
+        if (vits_opcode_legal_but_unsupported(opcode)) {
+            if (!vits->halted || vits->halted_at != offset)
+                WARN("vITS: unsupported command opcode 0x%02x at offset 0x%lx",
+                     opcode, (unsigned long)offset);
+            vits->halt_reason = VITS_ERR_UNSUPPORTED;
+            return -1;
+        }
         if (!vits->halted || vits->halted_at != offset)
             WARN("vITS: unknown command opcode 0x%02x at offset 0x%lx",
                  opcode, (unsigned long)offset);
