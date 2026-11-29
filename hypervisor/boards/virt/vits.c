@@ -661,14 +661,23 @@ static int vits_cmd_discard(struct vits_state *vits, uint64_t cmd[4],
  *   合法但未支持 → VITS_ERR_UNSUPPORTED，表示是实现缺口
  *   非法 opcode   → VITS_ERR_UNKNOWN_OPCODE，表示 Guest 发了非法命令
  *
- * 当前 vits.h 尚未登记任何合法但未实现的 opcode（各命令码需按规范原文核对，
- * 未经核对不写入），因此本函数恒返回 0，default 分支的行为与 Phase 9 一致。
- * 补入 VITS_CMD_* 定义后，只需在此处放开对应 opcode，分派逻辑无需改动。
+ * GICv4 命令（0x2x，如 VMAPP/VMOVP/VSGI）不在此列：vits_mmio_read 返回的
+ * TYPER 未置 VLPIS 位，不向 Guest 宣称虚拟 LPI 支持，Guest 不应发出。
  */
 static int vits_opcode_legal_but_unsupported(uint8_t opcode)
 {
-    (void)opcode;
-    return 0;
+    switch (opcode) {
+    case VITS_CMD_MOVI:
+    case VITS_CMD_INT:
+    case VITS_CMD_CLEAR:
+    case VITS_CMD_MAPI:
+    case VITS_CMD_INV:
+    case VITS_CMD_INVALL:
+    case VITS_CMD_MOVALL:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 /*

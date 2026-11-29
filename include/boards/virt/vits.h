@@ -63,11 +63,18 @@
 #define VITS_ERR_UNOWNED_DEVICE   2   /* MAPTI 的 requester 不属于本 VM */
 #define VITS_ERR_UNSUPPORTED      3   /* 命令合法但本实现不支持（如 MAPC 解绑） */
 
-/* ITS 命令操作码（与物理 ITS 一致） */
+/* ITS 命令操作码（与物理 ITS 一致，数值取自 Linux arm-gic-v3.h） */
+#define VITS_CMD_MOVI    0x01
+#define VITS_CMD_INT     0x03
+#define VITS_CMD_CLEAR   0x04
 #define VITS_CMD_SYNC    0x05
 #define VITS_CMD_MAPD    0x08
 #define VITS_CMD_MAPC    0x09
 #define VITS_CMD_MAPTI   0x0A
+#define VITS_CMD_MAPI    0x0B
+#define VITS_CMD_INV     0x0C
+#define VITS_CMD_INVALL  0x0D
+#define VITS_CMD_MOVALL  0x0E
 #define VITS_CMD_DISCARD 0x0F
 
 /* 命令大小：32 字节 */

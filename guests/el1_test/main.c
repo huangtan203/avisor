@@ -1318,10 +1318,17 @@ static u64 edu_bar0_base;
 #define VITS_ERR_UNSUPPORTED    3
 
 /* ITS 命令码 */
+#define ITS_CMD_MOVI       0x01
+#define ITS_CMD_INT        0x03
+#define ITS_CMD_CLEAR      0x04
 #define ITS_CMD_SYNC       0x05
 #define ITS_CMD_MAPD       0x08
 #define ITS_CMD_MAPC       0x09
 #define ITS_CMD_MAPTI      0x0A
+#define ITS_CMD_MAPI       0x0B
+#define ITS_CMD_INV        0x0C
+#define ITS_CMD_INVALL     0x0D
+#define ITS_CMD_MOVALL     0x0E
 #define ITS_CMD_DISCARD    0x0F
 
 /* 命令队列大小（1 页 = 128 条命令） */
@@ -5678,6 +5685,62 @@ static void vits_test(void)
         } else {
             guest_puts("vITS: edu function reset FAILED\n");
         }
+    }
+
+    /*
+     * 规范合法但未实现的命令（MOVI/INT/CLEAR/MAPI/INV/INVALL/MOVALL）
+     * 必须 fail-stop 并以 UNSUPPORTED 报告，而非 UNKNOWN_OPCODE。
+     * 每条命令单独测试：停在该槽位、上报原因码、再复位队列。
+     */
+    {
+        static const u8 unsupported_ops[] = {
+            ITS_CMD_MOVI, ITS_CMD_INT, ITS_CMD_CLEAR, ITS_CMD_MAPI,
+            ITS_CMD_INV, ITS_CMD_INVALL, ITS_CMD_MOVALL,
+        };
+        int ok = 1;
+
+        for (unsigned int k = 0; k < sizeof(unsupported_ops); k++) {
+            u64 *uslot = (u64 *)((u8 *)vits_cmdq_buf + vits_cwriter);
+            uslot[0] = unsupported_ops[k];
+            uslot[1] = 0;
+            uslot[2] = 0;
+            uslot[3] = 0;
+            asm volatile("dsb sy" ::: "memory");
+            u32 op_slot = vits_cwriter;
+            vits_cwriter += 32;
+            if (vits_cwriter >= VITS_CMDQ_SIZE)
+                vits_cwriter = 0;
+            mmio_write32(VITS_BASE + VITS_CWRITER, vits_cwriter);
+            if (mmio_read32(VITS_BASE + VITS_CREADR) != op_slot) {
+                guest_puts("vITS: FAILED (unsupported opcode consumed)\n");
+                ok = 0;
+                break;
+            }
+            u32 err = mmio_read32(VITS_BASE + VITS_ERR_STATUS);
+            if ((err & 1) == 0 ||
+                ((err >> 8) & 0xFF) != VITS_ERR_UNSUPPORTED ||
+                (err >> 16) != (op_slot / 32)) {
+                guest_puts("vITS: FAILED (unsupported opcode not reported as UNSUPPORTED)\n");
+                ok = 0;
+                break;
+            }
+
+            mmio_write32(VITS_BASE + VITS_CTLR, 0);
+            mmio_write32(VITS_BASE + VITS_CBASER,
+                         (u32)(((1ULL << 63) | (u64)vits_cmdq_buf) & 0xFFFFFFFFULL));
+            mmio_write32(VITS_BASE + VITS_CBASER + 4,
+                         (u32)(((1ULL << 63) | (u64)vits_cmdq_buf) >> 32));
+            vits_cwriter = 0;
+            mmio_write32(VITS_BASE + VITS_CTLR, 1);
+            if (mmio_read32(VITS_BASE + VITS_CREADR) != 0 ||
+                mmio_read32(VITS_BASE + VITS_CWRITER) != 0) {
+                guest_puts("vITS: FAILED (queue reset after unsupported opcode)\n");
+                ok = 0;
+                break;
+            }
+        }
+        if (ok)
+            guest_puts("vITS: 7 unsupported GICv3 opcodes halted with UNSUPPORTED\n");
     }
 }
 
