@@ -20,6 +20,29 @@
 
 #define VGIC_PENDING_CAPACITY 32
 
+/*
+ * Phase 205：硬件实际实现的 LR 数量（由 ICH_VTR_EL2.ListRegs 决定）。
+ * vgic_init() 中赋值；软件注入以它为上界，避免访问不存在的 LR。
+ */
+static unsigned int vgic_hw_nr_lrs = NR_VGIC_LRS;
+
+/*
+ * Phase 205：软件可用的 LR 槽位。
+ *   LR0 = vtimer HW 映射
+ *   LR2 = PCI INTx HW+EOI 映射
+ * 其余（LR1、LR3）供纯软件注入使用。LR1 优先，LR1 被占用时退到 LR3，
+ * 避免单个 LR 长期占用（如 active 状态的探针中断）导致 pending 队列饿死。
+ * 返回 0 表示该槽位不属于软件注入。
+ */
+static int vgic_lr_is_sw_slot(int idx)
+{
+    if (idx <= 0)
+        return 0;
+    if (idx >= (int)vgic_hw_nr_lrs)
+        return 0;
+    return idx != 2;
+}
+
 static inline uint64_t read_lr(int idx);
 static inline void write_lr(int idx, uint64_t val);
 
@@ -92,6 +115,7 @@ static inline uint64_t read_lr(int idx)
     case 0: return READ_SYSREG64(ICH_LR0_EL2);
     case 1: return READ_SYSREG64(ICH_LR1_EL2);
     case 2: return READ_SYSREG64(ICH_LR2_EL2);
+    case 3: return READ_SYSREG64(ICH_LR3_EL2);
     default: return 0;
     }
 }
@@ -102,6 +126,7 @@ static inline void write_lr(int idx, uint64_t val)
     case 0: WRITE_SYSREG64(val, ICH_LR0_EL2); break;
     case 1: WRITE_SYSREG64(val, ICH_LR1_EL2); break;
     case 2: WRITE_SYSREG64(val, ICH_LR2_EL2); break;
+    case 3: WRITE_SYSREG64(val, ICH_LR3_EL2); break;
     }
 }
 
@@ -115,9 +140,13 @@ static inline void write_lr(int idx, uint64_t val)
  */
 static void vgic_clear_pending_virq(uint32_t vintid)
 {
-    /* 只扫描软件使用的 LR1..NR-2（LR0 保留给 vtimer HW，LR2 给 PCI） */
-    for (int i = 1; i < NR_VGIC_LRS - 1; i++) {
-        uint64_t lr = read_lr(i);
+    /* 只扫描软件槽位（LR0 保留给 vtimer HW，LR2 给 PCI） */
+    for (int i = 1; i < (int)vgic_hw_nr_lrs; i++) {
+        uint64_t lr;
+
+        if (!vgic_lr_is_sw_slot(i))
+            continue;
+        lr = read_lr(i);
         if ((lr & ICH_LR_STATE_MASK) != ICH_LR_PENDING)
             continue;
         if ((lr & ICH_LR_HW) != 0)
@@ -139,8 +168,12 @@ static void vgic_clear_pending_virq(uint32_t vintid)
  */
 void vgic_handle_dir(uint32_t vintid)
 {
-    for (int i = 1; i < NR_VGIC_LRS - 1; i++) {
-        uint64_t lr = read_lr(i);
+    for (int i = 1; i < (int)vgic_hw_nr_lrs; i++) {
+        uint64_t lr;
+
+        if (!vgic_lr_is_sw_slot(i))
+            continue;
+        lr = read_lr(i);
         if ((lr & ICH_LR_STATE_MASK) != ICH_LR_ACTIVE)
             continue;
         if ((lr & ICH_LR_HW) != 0)
@@ -190,10 +223,23 @@ void vgic_init(void)
     }
 
     /*
-     * 4. 清零所有 LR
+     * 4. 读取硬件实际实现的 LR 数量并清零所有 LR
+     *    ICH_VTR_EL2.ListRegs[5:0] 为「数量减 1」。软件使用上限为
+     *    NR_VGIC_LRS；若硬件更少（如部分实现只有 3 个 LR），必须按
+     *    硬件数量裁剪，否则访问不存在的 ICH_LR3_EL2 会触发 UNDEF。
      */
-    for (int i = 0; i < NR_VGIC_LRS; i++)
-        write_lr(i, 0);
+    {
+        uint64_t vtr = READ_SYSREG64(ICH_VTR_EL2);
+        unsigned int nlr = (unsigned int)(vtr & 0x3f) + 1;
+
+        if (nlr > NR_VGIC_LRS)
+            nlr = NR_VGIC_LRS;
+        vgic_hw_nr_lrs = nlr;
+
+        for (unsigned int i = 0; i < nlr; i++)
+            write_lr((int)i, 0);
+        asm volatile("isb");
+    }
 
     /*
      * 5. 在 GIC Redistributor 中使能虚拟定时器的物理中断 PPI #27
@@ -214,7 +260,8 @@ void vgic_init(void)
         asm volatile("isb");
     }
 
-    INFO("vGIC: virtual CPU interface enabled (%d LRs)", NR_VGIC_LRS);
+    INFO("vGIC: virtual CPU interface enabled (%u LRs, hw=%u)",
+         (unsigned int)NR_VGIC_LRS, vgic_hw_nr_lrs);
 }
 
 /*
@@ -560,8 +607,13 @@ static int vgic_inject_virq_raw(uint32_t vintid)
 {
     uint8_t prio = virt_vgic_vintid_priority(current, vintid);
 
-    for (int i = 1; i < NR_VGIC_LRS - 1; i++) {
-        uint64_t lr = read_lr(i);
+    for (int i = 1; i < (int)vgic_hw_nr_lrs; i++) {
+        uint64_t lr;
+
+        /* Phase 205：跳过 HW 映射槽位（LR0/LR2），只用软件槽位 */
+        if (!vgic_lr_is_sw_slot(i))
+            continue;
+        lr = read_lr(i);
         if ((lr & ICH_LR_STATE_MASK) == 0) {
             /* 空闲：写入 pending 状态的虚拟中断 */
             lr = ((uint64_t)vintid & 0xffffffffULL)  /* vINTID */
@@ -590,7 +642,9 @@ void vgic_refill_pending(void)
 
     if (!current || current->pid == 0)
         return;
-    for (int i = 1; i < NR_VGIC_LRS - 1; i++) {
+    for (int i = 1; i < (int)vgic_hw_nr_lrs; i++) {
+        if (!vgic_lr_is_sw_slot(i))
+            continue;
         if ((read_lr(i) & ICH_LR_STATE_MASK) != 0)
             continue;
         if (vgic_pending_pop(&current->virt, &vintid) < 0)
@@ -634,8 +688,8 @@ int vgic_inject_virq(uint32_t vintid)
  */
 int vgic_is_virq_pending(uint32_t vintid)
 {
-    for (int i = 0; i < NR_VGIC_LRS; i++) {
-        uint64_t lr = read_lr(i);
+    for (unsigned int i = 0; i < vgic_hw_nr_lrs; i++) {
+        uint64_t lr = read_lr((int)i);
         if ((lr & ICH_LR_STATE_MASK) &&
             (uint32_t)(lr & 0xffffffffULL) == vintid)
             return 1;
@@ -650,8 +704,8 @@ void vgic_save_state(struct vm_virt_state *state)
 {
     state->gic_hcr = READ_SYSREG64(ICH_HCR_EL2);
     state->gic_vmcr = READ_SYSREG64(ICH_VMCR_EL2);
-    for (int i = 0; i < NR_VGIC_LRS; i++)
-        state->gic_lr[i] = read_lr(i);
+    for (unsigned int i = 0; i < NR_VGIC_LRS; i++)
+        state->gic_lr[i] = (i < vgic_hw_nr_lrs) ? read_lr((int)i) : 0;
     state->gic_ap0r0 = READ_SYSREG64(ICH_AP0R0_EL2);
     state->gic_ap1r0 = READ_SYSREG64(ICH_AP1R0_EL2);
 }
@@ -664,35 +718,39 @@ void vgic_restore_state(struct vm_virt_state *state)
     /* 先使能虚拟接口，再装载 LR/VMCR */
     WRITE_SYSREG64(state->gic_hcr, ICH_HCR_EL2);
     WRITE_SYSREG64(state->gic_vmcr, ICH_VMCR_EL2);
-    for (int i = 0; i < NR_VGIC_LRS; i++)
-        write_lr(i, state->gic_lr[i]);
+    for (unsigned int i = 0; i < vgic_hw_nr_lrs; i++)
+        write_lr((int)i, state->gic_lr[i]);
     WRITE_SYSREG64(state->gic_ap0r0, ICH_AP0R0_EL2);
     WRITE_SYSREG64(state->gic_ap1r0, ICH_AP1R0_EL2);
     asm volatile("isb");
 }
 
 /*
- * 把纯软件 vIRQ 写入 saved state 的 LR1 槽位。
+ * 把纯软件 vIRQ 写入 saved state 的软件槽位（LR1 优先，LR3 备用）。
  *
- * 与 vgic_inject_virq 一致：纯软件虚拟中断只使用 LR1
- * （LR0=vtimer HW 映射，LR2=PCI INTx HW+EOI 映射）。
- * 返回 0 成功，-1 LR1 被其他 vIRQ 占用且不可合并。
+ * 与 vgic_inject_virq_raw 的槽位选择保持一致：LR0=vtimer HW 映射，
+ * LR2=PCI INTx HW+EOI 映射，其余软件槽位任选其一。
+ * 返回 0 成功，-1 所有软件槽位都被其他 vIRQ 占用且不可合并。
  */
 static int vgic_inject_saved(struct vm_virt_state *virt, uint32_t vintid)
 {
-    int i = 1;  /* 纯软件注入固定 LR1 */
-    uint64_t lr = virt->gic_lr[i];
+    for (int i = 1; i < (int)vgic_hw_nr_lrs; i++) {
+        uint64_t lr;
 
-    if ((lr & ICH_LR_STATE_MASK) == 0) {
-        virt->gic_lr[i] = ((uint64_t)vintid & 0xffffffffULL)
-                          | ICH_LR_GROUP1
-                          | ICH_LR_PENDING;
-        return 0;
+        if (!vgic_lr_is_sw_slot(i))
+            continue;
+        lr = virt->gic_lr[i];
+        if ((lr & ICH_LR_STATE_MASK) == 0) {
+            virt->gic_lr[i] = ((uint64_t)vintid & 0xffffffffULL)
+                              | ICH_LR_GROUP1
+                              | ICH_LR_PENDING;
+            return 0;
+        }
+        /* 同一 vINTID 已 pending：边沿触发中断可合并 */
+        if (((uint32_t)(lr & 0xffffffffULL)) == vintid &&
+            (lr & ICH_LR_STATE_MASK) == ICH_LR_PENDING)
+            return 0;
     }
-    /* 同一 vINTID 已 pending：边沿触发中断可合并 */
-    if (((uint32_t)(lr & 0xffffffffULL)) == vintid &&
-        (lr & ICH_LR_STATE_MASK) == ICH_LR_PENDING)
-        return 0;
 
     return -1;
 }

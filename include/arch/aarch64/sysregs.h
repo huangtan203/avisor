@@ -113,6 +113,7 @@
 #define ICH_LR0_EL2  S3_4_C12_C12_0 /* List Register 0 */
 #define ICH_LR1_EL2  S3_4_C12_C12_1 /* List Register 1 */
 #define ICH_LR2_EL2  S3_4_C12_C12_2 /* List Register 2 (PCI INTx HW+EOI) */
+#define ICH_LR3_EL2  S3_4_C12_C12_3 /* List Register 3 (软件注入第二槽位) */
 #define ICH_EISR_EL2 S3_4_C12_C11_3 /* 哪些 LR 处于 active（只读） */
 #define ICH_ELRSR_EL2 S3_4_C12_C11_5 /* 哪些 LR 为空（只读） */
 #define ICH_MISR_EL2  S3_4_C12_C11_2 /* 维护中断状态（只读）：硬件认为有待处理的维护中断 */
@@ -120,9 +121,11 @@
 #define ICH_AP0R0_EL2 S3_4_C12_C8_0  /* Group0 活动优先级（bit n = 优先级组 n 有 active） */
 #define ICH_AP1R0_EL2 S3_4_C12_C9_0  /* Group1 活动优先级（bit n = 优先级组 n 有 active） */
 
-/* LR 数量（我们使用的数量，实际硬件可能更多）
- * Phase 7 扩展为 3：LR0=vtimer, LR1=软件注入, LR2=PCI INTx HW+EOI */
-#define NR_VGIC_LRS   3
+/* LR 数量（软件使用的上限，硬件实际数量由 ICH_VTR_EL2.ListRegs 决定）
+ * Phase 7：LR0=vtimer HW, LR1=软件注入, LR2=PCI INTx HW+EOI
+ * Phase 205：LR3=软件注入备用槽位。软件注入只固定用 LR1 时，若 LR1 被
+ *            长期占用（如探针中断保持 active），pending 队列永久饿死。 */
+#define NR_VGIC_LRS   4
 
 /* ICH_HCR_EL2 位 */
 #define ICH_HCR_EL2_EN (1 << 0) /* 使能虚拟 CPU 接口 */
