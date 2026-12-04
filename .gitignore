@@ -1,4 +1,5 @@
 # Build outputs
+build/
 build_*/
 bin_*/
 *.o
@@ -8,9 +9,13 @@ bin_*/
 guests/*/*.bin
 
 # Editor files
+.vscode/
 *.swp
 *.swo
 *~
+
+# Local debug scripts
+.p[0-9]*_*
 
 # OS files
 .DS_Store
