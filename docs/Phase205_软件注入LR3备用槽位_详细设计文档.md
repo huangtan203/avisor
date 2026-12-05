@@ -134,6 +134,23 @@ for (unsigned int i = 0; i < vgic_hw_nr_lrs; i++)
 #define NR_VGIC_LRS  4
 ```
 
+### 4.6 观测接口扩展
+
+`HVC_VGIC_LR_DUMP` 原本只导出 LR0/LR1/LR2 与 4 个控制寄存器，共 8 项，LR3 不可见，导致本阶段上线后无法直接观测备用槽位是否被使用。
+
+接口扩展为 10 项：
+
+| 索引 | 内容 |
+|---|---|
+| 0–2 | LR0 / LR1 / LR2 |
+| 3–7 | VMCR / ELRSR / EISR / HCR / MISR |
+| 8 | LR3 |
+| 9 | 硬件实际 LR 数量 |
+
+guest 侧 `lr_dump_buf` 同步扩到 10 项，并新增 `LR_DUMP_LR3`、`LR_DUMP_HW_NR` 两个索引常量。
+
+hypervisor 侧通过 `vgic_get_lr3()` 读取，硬件 LR 少于 4 个时返回 0，避免访问不存在的 `ICH_LR3_EL2` 触发 UNDEF；`vgic_hw_lr_count()` 暴露运行时探测值，供 guest 侧区分「槽位未被使用」与「硬件没有该槽位」。
+
 ## 5. 架构
 
 ```mermaid
@@ -211,9 +228,35 @@ LR3 承接了 LR1 让出的槽位，SPI 52（`0x34`）已处于 pending 状态�
 
 PASS 在 105–109 间波动，为测试并行竞争导致的既有项目差异。每轮均正确输出 `vGIC: virtual CPU interface enabled (4 LRs, hw=4)`，无残留探针输出。
 
+### 8.5 备用槽位功能用例
+
+`probe_lr3_fallback()` 是常驻回归用例，不是临时探针：
+
+1. 先对 vINTID 101 写一次 DIR，清掉前序用例（`probe_dir_nomatch`）可能残留的 active 条目；
+2. 注入 101，其 handler 只做 EOIR 不做 DIR，使 LR1 停在 active；
+3. 读 LR 快照确认 LR1 为 active；
+4. 屏蔽 IRQ 后注入 54，**在开中断前**读回 LR3；
+5. 断言第二次注入返回 0 且 54 落在 LR3。
+
+第 4 步必须在 `daifclr` 之前读取：开中断后中断会被立刻取走并由 handler 完成 EOIR+DIR，LR3 已被清空，读到的是空值。
+
+vm1、vm2 各执行一次，输出一致：
+
+```
+hw_lrs=4 ret_hold=0 LR1=90a0000000000065 ret_spill=0 LR3=50a0000000000036
+PASSED: LR1 占用时注入落入 LR3
+```
+
+`0x36` 即 54，确认落在 LR3。硬件 LR 不足 4 个时该用例输出 `SKIPPED` 而非 `FAILED`，避免在只有 3 个 LR 的平台上误报。
+
+### 8.6 对照验证
+
+把本阶段四处改动 stash 后重新构建，运行同一套测试：基线 38 项 PASS、0 FAIL、0 PANIC；恢复改动后 40 项 PASS、0 FAIL、0 PANIC。增量恰为新增的两个用例，无回归。
+
 ## 9. 局限与后续
 
 1. **QEMU 与真实硬件的 LR 数量未对齐验证**。QEMU 报告 4 个 LR；AGX Orin 等目标平台的 `ICH_VTR_EL2` 尚未实测。代码已按 VTR 自适应，理论上硬件只有 3 个 LR 时会退回仅 LR1（此时饿死问题仍存在），因此在 Orin 上必须先确认 ListRegs 值。
 2. **同优先级不可抢占**是设计使然，不是本阶段引入的问题。若真机上出现"队列长期不推进"，除槽位数量外还需检查优先级分配是否相同。
 3. **本阶段不解决 Phase 203 的 PANIC 根因**。Phase 203 已排除三条主要写入路径（回卷快照换入、push/pop 写入、迁移 memcpy 搬运），本阶段发现的是消费侧的独立缺陷，两者没有观察到因果关联。
 4. **维护中断（MI）未实现**。LR 全部占满时依赖下次世界切换的 `vgic_refill_pending()`，中间没有硬件 MI 驱动的补填。
+5. **LR dump 在硬件不足 4 个 LR 时第 8 项恒为 0**。`vgic_get_lr3()` 选择返回 0 而不是尝试读取，因此观测者无法从该项区分「LR3 空」与「硬件无 LR3」。需要判别时读第 9 项（硬件 LR 数量）。

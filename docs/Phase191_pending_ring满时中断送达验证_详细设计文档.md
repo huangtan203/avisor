@@ -149,7 +149,7 @@ guest 侧：
 - `guests/el1_test/main.c`：`P191_BASE_VIRQ`、`P191_COUNT`、`p191_received`、`p191_hit`、`p191_popcount`、`phase191_pending_ring_full_test`，以及 52/60/72 三处分支中的 `p191_hit` 计入。
 - 调用点位于 `main.c` 约 5630 行。
 - 与旧版本相比：去掉 `daifset`，改为 `daifclr`；注入前把 52..91 的 GICD 优先级设为 `0x00`，结束后恢复 `0xA0`；删除 `accepted == 33` 容量断言。
-- LR 转储改用 `lr_dump_read()` 走 guest 缓冲区（`HVC_VGIC_LR_DUMP` 扩展为写 8 个 `uint64_t`），替代原先逐个寄存器用 `x0..x3` 回传的写法。
+- LR 转储改用 `lr_dump_read()` 走 guest 缓冲区（`HVC_VGIC_LR_DUMP` 扩展为写 8 个 `uint64_t`；Phase 205 进一步扩到 10 项，追加 LR3 与硬件 LR 数量），替代原先逐个寄存器用 `x0..x3` 回传的写法。
 
 hypervisor 侧：
 
