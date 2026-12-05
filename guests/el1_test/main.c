@@ -197,6 +197,7 @@ static volatile u64 p191_received[2];
 /*
  * LR 转储缓冲区（HVC_VGIC_LR_DUMP 写入）。
  * 顺序：[0]=LR0 [1]=LR1 [2]=LR2 [3]=VMCR [4]=ELRSR [5]=EISR
+ *       [6]=HCR [7]=MISR [8]=LR3 [9]=硬件 LR 数量
  */
 #define LR_DUMP_LR0    0
 #define LR_DUMP_LR1    1
@@ -206,7 +207,9 @@ static volatile u64 p191_received[2];
 #define LR_DUMP_EISR   5
 #define LR_DUMP_HCR    6
 #define LR_DUMP_MISR   7
-static volatile u64 lr_dump_buf[8] __attribute__((aligned(64)));
+#define LR_DUMP_LR3    8
+#define LR_DUMP_HW_NR  9
+static volatile u64 lr_dump_buf[10] __attribute__((aligned(64)));
 
 /* 读取当前 LR 快照到 lr_dump_buf；返回 hypervisor 的 x0（0=成功） */
 static u64 lr_dump_read(void)
@@ -3014,6 +3017,85 @@ static void probe_dir_semantics(void)
         guest_puts("  PASSED: EOIR 仅降优先级（LR 保持 active），DIR 去活并清除 LR\n");
     else
         guest_puts("  FAILED: DIR 语义与 VEOIM=1 预期不符\n");
+}
+
+/*
+ * Phase 205：验证 LR1 被占用时软件注入退到 LR3。
+ *
+ * 步骤：
+ *   1. 注入 vINTID 101（handler 只做 EOIR，LR 保持 active，占住 LR1）；
+ *   2. 读 LR dump，确认 LR1 为 active；
+ *   3. 注入 vINTID 54（同为软件注入路径），读回 LR3；
+ *   4. 断言第二个中断落在 LR3 而非失败或覆盖 LR1。
+ *
+ * 收尾：对两个 vINTID 各写一次 DIR，清空 LR1/LR3，避免影响后续用例。
+ */
+#define P205_LR_HOLD_VIRQ  101
+#define P205_LR_SPILL_VIRQ 54
+static void probe_lr3_fallback(void)
+{
+    guest_puts("\nProbe: software inject falls back to LR3 (Phase 205)\n");
+
+    /*
+     * 前置用例（probe_dir_nomatch）结束时 LR1 可能仍停着 101 的 active
+     * 条目。先 DIR 清干净，否则本次注入 101 会直接落进 LR3，测不到预期
+     * 的「LR1 占用 → LR3 承接」路径。
+     */
+    icc_dir_write(P205_LR_HOLD_VIRQ);
+    asm volatile("isb" ::: "memory");
+
+    p194_eoir_done = 0;
+    asm volatile("msr daifset, #2" ::: "memory");
+    int ret1 = vgicd_inject(P205_LR_HOLD_VIRQ);
+    asm volatile("msr daifclr, #2" ::: "memory");
+
+    for (volatile int i = 0; i < 2000000 && !p194_eoir_done; i++)
+        asm volatile("nop");
+
+    (void)lr_dump_read();
+    u64 lr1_held = lr_dump_buf[LR_DUMP_LR1];
+    unsigned int hw_nr = (unsigned int)lr_dump_buf[LR_DUMP_HW_NR];
+
+    /*
+     * 注入第二个中断后、开中断前读 LR3。若在 daifclr 之后读，中断会被
+     * 立即取走并由 handler 完成 EOIR+DIR，LR3 已被清空。
+     */
+    asm volatile("msr daifset, #2" ::: "memory");
+    int ret2 = vgicd_inject(P205_LR_SPILL_VIRQ);
+
+    (void)lr_dump_read();
+    u64 lr3_after = lr_dump_buf[LR_DUMP_LR3];
+
+    asm volatile("msr daifclr, #2" ::: "memory");
+
+    int lr1_active = ((lr1_held >> 62) == 2);   /* state = ACTIVE(10b) */
+    int lr3_has_irq = ((u32)(lr3_after & 0xffffffffULL) ==
+                       P205_LR_SPILL_VIRQ) &&
+                      ((lr3_after >> 62) != 0);   /* state 非 empty */
+
+    guest_puts("  hw_lrs=");
+    puts_dec((u64)hw_nr);
+    guest_puts(" ret_hold=");
+    puts_dec((u64)ret1);
+    guest_puts(" LR1=");
+    puts_hex(lr1_held, 16);
+    guest_puts(" ret_spill=");
+    puts_dec((u64)ret2);
+    guest_puts(" LR3=");
+    puts_hex(lr3_after, 16);
+    guest_puts("\n");
+
+    if (hw_nr >= 4 && ret1 == 0 && ret2 == 0 && lr1_active && lr3_has_irq)
+        guest_puts("  PASSED: LR1 占用时注入落入 LR3\n");
+    else if (hw_nr < 4 && ret2 == 0)
+        guest_puts("  SKIPPED: 硬件 LR 不足 4 个，无备用槽位\n");
+    else
+        guest_puts("  FAILED: 备用槽位未生效\n");
+
+    /* 清空两个 active 条目，避免残留影响后续用例 */
+    icc_dir_write(P205_LR_HOLD_VIRQ);
+    icc_dir_write(P205_LR_SPILL_VIRQ);
+    asm volatile("isb" ::: "memory");
 }
 
 /*
@@ -6055,6 +6137,7 @@ void guest_main(void)
     probe_lr1_after_eoi();
     probe_dir_semantics();
     probe_dir_nomatch();
+    probe_lr3_fallback();
     probe_hw_lr_dir();
     probe_hw_lr2_dir();
     probe_ppi27_phys_dir();

@@ -584,6 +584,18 @@ uint64_t vgic_get_lr0(void)
     return READ_SYSREG64(ICH_LR0_EL2);
 }
 
+uint64_t vgic_get_lr3(void)
+{
+    if (vgic_hw_nr_lrs < 4)
+        return 0;
+    return read_lr(3);
+}
+
+unsigned int vgic_hw_lr_count(void)
+{
+    return vgic_hw_nr_lrs;
+}
+
 /*
  * 纯软件注入虚拟中断（不关联物理中断）
  *

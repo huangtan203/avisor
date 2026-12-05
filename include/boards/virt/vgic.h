@@ -118,6 +118,15 @@ void vgic_inject_virq_hw_eoi(uint32_t vintid, uint32_t pintid);
 uint64_t vgic_get_lr0(void);
 
 /*
+ * 读取 LR3（软件注入备用槽位）。
+ * 硬件 LR 少于 4 个时返回 0，不访问不存在的寄存器。
+ */
+uint64_t vgic_get_lr3(void);
+
+/* 返回硬件实际实现的 LR 数量（由 ICH_VTR_EL2.ListRegs 决定） */
+unsigned int vgic_hw_lr_count(void);
+
+/*
  * 纯软件注入虚拟中断（不关联物理中断，用于 virtio 等设备）
  * 返回 0 成功，-1 没有空闲 LR
  */

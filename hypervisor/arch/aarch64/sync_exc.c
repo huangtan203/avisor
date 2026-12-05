@@ -216,7 +216,7 @@ void handle_hvc64(unsigned long hvc_nr)
 	 * 走 guest 内存则完全绕开这条隐式契约。
 	 */
 	case HVC_VGIC_LR_DUMP: {
-		uint64_t vals[8];
+		uint64_t vals[10];
 		paddr_t pa;
 		void *dst;
 		int i;
@@ -229,6 +229,9 @@ void handle_hvc64(unsigned long hvc_nr)
 		vals[5] = READ_SYSREG64(ICH_EISR_EL2);
 		vals[6] = READ_SYSREG64(ICH_HCR_EL2);
 		vals[7] = READ_SYSREG64(ICH_MISR_EL2);
+		/* Phase 205：LR3 为软件注入备用槽位，硬件不足 4 个时返回 0 */
+		vals[8] = vgic_get_lr3();
+		vals[9] = (uint64_t)vgic_hw_lr_count();
 
 		if (ipa_to_pa(current, regs->regs[0], &pa) != 0) {
 			regs->regs[0] = (uint64_t)-1;
@@ -243,7 +246,7 @@ void handle_hvc64(unsigned long hvc_nr)
 			break;
 		}
 
-		for (i = 0; i < 8; i++)
+		for (i = 0; i < 10; i++)
 			((uint64_t *)dst)[i] = vals[i];
 
 		/*
