@@ -94,16 +94,55 @@ out:
     return ret;
 }
 
-static int vgic_pending_pop(struct vm_virt_state *virt, uint32_t *vintid)
+/*
+ * 从 pending 队列取出一个条目。
+ *
+ * Phase 206：原实现按入队顺序（FIFO）出队，会让后到的高优先级中断排在
+ * 先到的低优先级中断之后。GIC 语义要求空闲 LR 装载当前最高优先级的
+ * pending 中断，因此这里遍历队列挑选优先级数值最小者；同优先级保持
+ * FIFO（只在严格更小时替换），被取走条目之后的元素整体前移一格，
+ * 其余条目的相对顺序不变。
+ *
+ * 返回 0 成功，-1 队列为空。
+ */
+static int vgic_pending_pop(struct task_struct *vm, uint32_t *vintid)
 {
+    struct vm_virt_state *virt = &vm->virt;
+    unsigned int best = 0;
+    uint8_t best_prio = 0;
+    int found = 0;
+
     vgic_pending_lock(virt);
     if (!virt->vgic_pending_count) {
         vgic_pending_unlock(virt);
         return -1;
     }
-    *vintid = virt->vgic_pending[virt->vgic_pending_head];
-    virt->vgic_pending_head =
-        (virt->vgic_pending_head + 1) % VGIC_PENDING_CAPACITY;
+
+    for (unsigned int i = 0; i < virt->vgic_pending_count; i++) {
+        unsigned int pos = (virt->vgic_pending_head + i) %
+                           VGIC_PENDING_CAPACITY;
+        uint8_t prio = virt_vgic_vintid_priority(vm, virt->vgic_pending[pos]);
+
+        if (!found || prio < best_prio) {
+            found = 1;
+            best = i;
+            best_prio = prio;
+        }
+    }
+
+    *vintid = virt->vgic_pending[(virt->vgic_pending_head + best) %
+                                 VGIC_PENDING_CAPACITY];
+
+    /* 把 best 之后的元素整体前移一格，保持其余条目相对顺序 */
+    for (unsigned int i = best; i + 1 < virt->vgic_pending_count; i++) {
+        unsigned int dst = (virt->vgic_pending_head + i) %
+                           VGIC_PENDING_CAPACITY;
+        unsigned int src = (virt->vgic_pending_head + i + 1) %
+                           VGIC_PENDING_CAPACITY;
+        virt->vgic_pending[dst] = virt->vgic_pending[src];
+    }
+    virt->vgic_pending_tail = (virt->vgic_pending_tail + VGIC_PENDING_CAPACITY - 1) %
+                              VGIC_PENDING_CAPACITY;
     virt->vgic_pending_count--;
     vgic_pending_unlock(virt);
     return 0;
@@ -659,7 +698,7 @@ void vgic_refill_pending(void)
             continue;
         if ((read_lr(i) & ICH_LR_STATE_MASK) != 0)
             continue;
-        if (vgic_pending_pop(&current->virt, &vintid) < 0)
+        if (vgic_pending_pop(current, &vintid) < 0)
             return;
         if (vgic_inject_virq_raw(vintid) < 0) {
             vgic_pending_push(&current->virt, vintid);
@@ -843,7 +882,7 @@ void vgic_ipi_update_handle(void)
             vgic_refill_pending();
         } else {
             uint32_t vintid;
-            if (vgic_pending_pop(&vm->virt, &vintid) == 0 &&
+            if (vgic_pending_pop(vm, &vintid) == 0 &&
                 vgic_inject_saved(&vm->virt, vintid) < 0)
                 vgic_pending_push(&vm->virt, vintid);
         }

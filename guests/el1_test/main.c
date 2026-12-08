@@ -3099,6 +3099,175 @@ static void probe_lr3_fallback(void)
 }
 
 /*
+ * Phase 206：pending 队列按优先级出队验证
+ *
+ * 目的：确认 vgic_pending_pop() 不是按入队顺序（FIFO）而是按 GIC 优先级
+ * 数值最小者出队。若仍是 FIFO，先入队的低优先级中断会先被补填。
+ *
+ * 步骤：
+ *   1. 注入 A(103)、B(104)，handler 只 EOIR 不 DIR，两个软件槽位
+ *      （LR1/LR3）各停一个 active 条目，队列因此得以留存后续注入；
+ *   2. 先把 54 的优先级设为 0xE0（低），注入 54 → 入队；
+ *   3. 再把 105 的优先级设为 0x10（高），注入 105 → 入队（排在 54 之后）；
+ *   4. 写 DIR 清掉 A，腾出 LR1；
+ *   5. 读 LR1：按优先级出队应补填 105，FIFO 则补填 54。
+ *
+ * 收尾：DIR 清空 A/B 及被补填的条目，恢复 54/105 的优先级为默认 0xA0。
+ */
+#define P206_HOLD_VIRQ_A  103
+#define P206_HOLD_VIRQ_B  104
+#define P206_LOW_VIRQ     54
+#define P206_HIGH_VIRQ    105
+static volatile int p206_hold_a_done;
+static volatile int p206_hold_b_done;
+
+static void probe_pending_priority_order(void)
+{
+    guest_puts("\nProbe: pending queue pops by priority (Phase 206)\n");
+
+    /* 清理可能残留的 active 条目 */
+    icc_dir_write(P206_HOLD_VIRQ_A);
+    icc_dir_write(P206_HOLD_VIRQ_B);
+    icc_dir_write(P206_LOW_VIRQ);
+    icc_dir_write(P206_HIGH_VIRQ);
+    asm volatile("isb" ::: "memory");
+
+    p206_hold_a_done = 0;
+    p206_hold_b_done = 0;
+
+    /* 1. 占住两个软件槽位：A 先落 LR1，B 再落 LR3 */
+    asm volatile("msr daifset, #2" ::: "memory");
+    int ret_a = vgicd_inject(P206_HOLD_VIRQ_A);
+    asm volatile("msr daifclr, #2" ::: "memory");
+    for (volatile int i = 0; i < 2000000 && !p206_hold_a_done; i++)
+        asm volatile("nop");
+
+    asm volatile("msr daifset, #2" ::: "memory");
+    int ret_b = vgicd_inject(P206_HOLD_VIRQ_B);
+    asm volatile("msr daifclr, #2" ::: "memory");
+    for (volatile int i = 0; i < 2000000 && !p206_hold_b_done; i++)
+        asm volatile("nop");
+
+    (void)lr_dump_read();
+    u64 lr1_hold = lr_dump_buf[LR_DUMP_LR1];
+    u64 lr3_hold = lr_dump_buf[LR_DUMP_LR3];
+
+    /*
+     * 2/3. 两个槽位都被 active 占住后，低位与高位中断相继入队。
+     * 注入时关中断，避免 handler 抢在入队前把条目取走。
+     */
+    mmio_write32((void *)GICD_IPRIORITYR(P206_LOW_VIRQ / 4),
+                 (u32)0xE0u << ((P206_LOW_VIRQ % 4) * 8));
+    mmio_write32((void *)GICD_IPRIORITYR(P206_HIGH_VIRQ / 4),
+                 (u32)0x10u << ((P206_HIGH_VIRQ % 4) * 8));
+
+    asm volatile("msr daifset, #2" ::: "memory");
+    int ret_low = vgicd_inject(P206_LOW_VIRQ);
+    int ret_high = vgicd_inject(P206_HIGH_VIRQ);
+
+    /*
+     * 4. DIR 清掉 A 腾出 LR1，随后读 LR1，确认补填的是哪一个。
+     */
+    icc_dir_write(P206_HOLD_VIRQ_A);
+    asm volatile("isb" ::: "memory");
+
+    (void)lr_dump_read();
+    u64 lr1_after = lr_dump_buf[LR_DUMP_LR1];
+    asm volatile("msr daifclr, #2" ::: "memory");
+
+    u32 refilled = (u32)(lr1_after & 0xffffffffULL);
+    int lr1_busy_before = ((lr1_hold >> 62) == 2) &&
+                          ((u32)(lr1_hold & 0xffffffffULL) == P206_HOLD_VIRQ_A);
+    int lr3_busy_before = ((lr3_hold >> 62) == 2) &&
+                          ((u32)(lr3_hold & 0xffffffffULL) == P206_HOLD_VIRQ_B);
+    int refilled_high = (refilled == P206_HIGH_VIRQ) &&
+                        ((lr1_after >> 62) != 0);
+
+    guest_puts("  ret_a=");
+    puts_dec((u64)ret_a);
+    guest_puts(" ret_b=");
+    puts_dec((u64)ret_b);
+    guest_puts(" ret_low=");
+    puts_dec((u64)ret_low);
+    guest_puts(" ret_high=");
+    puts_dec((u64)ret_high);
+    guest_puts("\n  LR1_hold=");
+    puts_hex(lr1_hold, 16);
+    guest_puts(" LR3_hold=");
+    puts_hex(lr3_hold, 16);
+    guest_puts(" LR1_refill=");
+    puts_hex(lr1_after, 16);
+    guest_puts("\n");
+
+    if (ret_a == 0 && ret_b == 0 && ret_low == 0 && ret_high == 0 &&
+        lr1_busy_before && lr3_busy_before && refilled_high)
+        guest_puts("  PASSED: 高位中断先于先入队的低位中断被补填\n");
+    else if (refilled == P206_LOW_VIRQ)
+        guest_puts("  FAILED: 仍按 FIFO 补填，低优先级抢先\n");
+    else
+        guest_puts("  FAILED: 优先级出队未生效\n");
+
+    /* 收尾：清空 active 条目并恢复默认优先级 */
+    icc_dir_write(P206_HOLD_VIRQ_A);
+    icc_dir_write(P206_HOLD_VIRQ_B);
+    icc_dir_write(P206_LOW_VIRQ);
+    icc_dir_write(P206_HIGH_VIRQ);
+    mmio_write32((void *)GICD_IPRIORITYR(P206_LOW_VIRQ / 4), 0xA0A0A0A0u);
+    mmio_write32((void *)GICD_IPRIORITYR(P206_HIGH_VIRQ / 4), 0xA0A0A0A0u);
+    asm volatile("isb" ::: "memory");
+
+    /*
+     * 同优先级保序：106/107 同为 0x40，先注 106 后注 107，
+     * 出队应仍取 106（严格小于才替换）。
+     */
+    p206_hold_a_done = 0;
+    p206_hold_b_done = 0;
+
+    asm volatile("msr daifset, #2" ::: "memory");
+    int rt_a = vgicd_inject(P206_HOLD_VIRQ_A);
+    asm volatile("msr daifclr, #2" ::: "memory");
+    for (volatile int i = 0; i < 2000000 && !p206_hold_a_done; i++)
+        asm volatile("nop");
+    asm volatile("msr daifset, #2" ::: "memory");
+    int rt_b = vgicd_inject(P206_HOLD_VIRQ_B);
+    asm volatile("msr daifclr, #2" ::: "memory");
+    for (volatile int i = 0; i < 2000000 && !p206_hold_b_done; i++)
+        asm volatile("nop");
+
+    mmio_write32((void *)GICD_IPRIORITYR(P206_LOW_VIRQ / 4),
+                 (u32)0x40u << ((P206_LOW_VIRQ % 4) * 8));
+    mmio_write32((void *)GICD_IPRIORITYR(P206_HIGH_VIRQ / 4),
+                 (u32)0x40u << ((P206_HIGH_VIRQ % 4) * 8));
+
+    asm volatile("msr daifset, #2" ::: "memory");
+    int rt_low = vgicd_inject(P206_LOW_VIRQ);
+    int rt_high = vgicd_inject(P206_HIGH_VIRQ);
+    icc_dir_write(P206_HOLD_VIRQ_A);
+    asm volatile("isb" ::: "memory");
+    (void)lr_dump_read();
+    u64 lr1_tie = lr_dump_buf[LR_DUMP_LR1];
+    asm volatile("msr daifclr, #2" ::: "memory");
+
+    u32 tie_refilled = (u32)(lr1_tie & 0xffffffffULL);
+    guest_puts("  tie_refill=");
+    puts_hex(lr1_tie, 16);
+    guest_puts("\n");
+    if (rt_a == 0 && rt_b == 0 && rt_low == 0 && rt_high == 0 &&
+        tie_refilled == P206_LOW_VIRQ)
+        guest_puts("  PASSED: 同优先级仍保入队顺序\n");
+    else
+        guest_puts("  FAILED: 同优先级被打乱\n");
+
+    icc_dir_write(P206_HOLD_VIRQ_A);
+    icc_dir_write(P206_HOLD_VIRQ_B);
+    icc_dir_write(P206_LOW_VIRQ);
+    icc_dir_write(P206_HIGH_VIRQ);
+    mmio_write32((void *)GICD_IPRIORITYR(P206_LOW_VIRQ / 4), 0xA0A0A0A0u);
+    mmio_write32((void *)GICD_IPRIORITYR(P206_HIGH_VIRQ / 4), 0xA0A0A0A0u);
+    asm volatile("isb" ::: "memory");
+}
+
+/*
  * Phase 196 不匹配 DIR 探针：注入 P194_DIR_VIRQ（101，handler 只做 EOIR，
  * LR 保持 active），再对不存在 active 条目的 vINTID 102 写 DIR，LR1 应不变。
  */
@@ -5891,6 +6060,17 @@ void guest_irq_handler(void)
         icc_eoir1_write(iar);
         p194_eoir_done = 1;
         return;
+    } else if (intid == P206_HOLD_VIRQ_A || intid == P206_HOLD_VIRQ_B) {
+        /*
+         * Phase 206 优先级出队探针：只执行 EOIR，让 LR 保持 active，
+         * 从而人为占住软件槽位（A→LR1，B→LR3），把后续中断压进队列。
+         */
+        icc_eoir1_write(iar);
+        if (intid == P206_HOLD_VIRQ_A)
+            p206_hold_a_done = 1;
+        else
+            p206_hold_b_done = 1;
+        return;
     } else if (intid < 16) {
         /* Phase 12: SGI（软件生成中断，vSGI 测试用）
          * SGI INTID 范围 0-15。
@@ -6138,6 +6318,7 @@ void guest_main(void)
     probe_dir_semantics();
     probe_dir_nomatch();
     probe_lr3_fallback();
+    probe_pending_priority_order();
     probe_hw_lr_dir();
     probe_hw_lr2_dir();
     probe_ppi27_phys_dir();
